@@ -47,6 +47,11 @@
   .clock { text-align: right; }
   .clock .time { font-size: 30px; font-weight: 700; letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
   .clock .date { font-size: 13px; color: var(--muted); margin-top: 2px; }
+  /* Staleness is the failure mode staff can't otherwise see: a frozen list
+     looks exactly like an accurate one. Say when the data last landed. */
+  .clock .sync { font-size: 12px; color: var(--muted); margin-top: 3px; }
+  .clock .sync.stale { color: var(--accent); font-weight: 600; }
+  .clock .sync.dead { color: var(--red); font-weight: 600; }
 
   /* ---------- views ---------- */
   main { padding: 12px 36px 120px; }
@@ -315,6 +320,7 @@
   <div class="clock">
     <div class="time" id="hdr-time">--:--</div>
     <div class="date" id="hdr-date"></div>
+    <div class="sync" id="hdr-sync" hidden></div>
   </div>
 </header>
 
@@ -323,6 +329,7 @@
     <div class="spinner" id="boot-spin"></div>
     <div id="boot-msg">Loading…</div>
     <button class="btn retry" id="boot-retry" hidden>Try again</button>
+    <button class="btn retry" id="boot-pair" hidden>Pair this tablet</button>
   </div>
 
   <section id="view-home" hidden>
@@ -390,6 +397,13 @@
     <div class="panel">
       <h2>Employees</h2>
       <div id="admin-list"></div>
+      <div class="danger-note" style="margin-bottom:0">
+        Edited the <b>Punches</b> sheet by hand? Statuses catch up on their own
+        within 30 minutes, or tap resync to apply the change now.
+      </div>
+      <div class="form-row">
+        <button class="btn grey" id="btn-resync">Resync from sheet</button>
+      </div>
     </div>
 
     <div class="panel">
@@ -422,6 +436,18 @@
       <div class="form-row">
         <input class="field" type="date" id="purge-date" style="max-width:200px">
         <button class="btn red" id="btn-purge">Purge</button>
+      </div>
+    </div>
+
+    <div class="panel danger-panel">
+      <h2>Unpair all tablets</h2>
+      <div class="danger-note">
+        Revokes every paired device, including this one. Use if a tablet is
+        lost or stolen. Each tablet then has to be paired again with the
+        admin PIN before it can show or record anything.
+      </div>
+      <div class="form-row">
+        <button class="btn red" id="btn-unpair">Unpair all</button>
       </div>
     </div>
   </div>
@@ -460,6 +486,21 @@ let adminHash = null;        // held in memory only while the panel is unlocked
 const wrongAttempts = {};    // key -> consecutive bad-PIN count
 let modalBusy = false;
 
+/* Device token. Issued by the server in exchange for the admin PIN and kept
+   in localStorage — never in .env, which is world-readable on a static host.
+   The deployment URL alone therefore reveals no roster and can't punch. */
+const TOKEN_KEY = "bentoclock.deviceToken";
+let deviceToken = localStorage.getItem(TOKEN_KEY) || "";
+
+/* Monotonic state generation. Every fetch claims a number before it starts;
+   every local mutation (a punch) bumps it. A response whose number is no
+   longer current is dropped instead of overwriting newer truth. This is what
+   stops a slow 5-minute refresh from resurrecting a pre-punch snapshot and
+   wiping someone off the "on the clock" list. */
+let stateGen = 0;
+let lastSyncAt = 0;          // epoch ms of the last accepted state
+let clockSkewMs = 0;         // tablet clock minus server clock
+
 const $ = (id) => document.getElementById(id);
 
 /* ---------------- crypto ---------------- */
@@ -471,19 +512,69 @@ async function hashPin(pin) {
 /* ---------------- api ----------------
    POST bodies use Content-Type text/plain so the browser treats the
    request as "simple" and skips the CORS preflight Apps Script can't answer. */
+class ApiError extends Error {}
+
+// Apps Script answers overload and auth problems with an HTML page, not JSON.
+// Parsing that as JSON throws a SyntaxError the old code reported as
+// "No connection", which sent people to check the wifi over a server issue.
+async function readJson(res) {
+  if (!res.ok) throw new ApiError("HTTP " + res.status);
+  const text = await res.text();
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new ApiError("Server returned a non-JSON response");
+  }
+}
+
 async function api(body) {
   const res = await fetch(SCRIPT_URL, {
     method: "POST",
     headers: { "Content-Type": "text/plain;charset=utf-8" },
-    body: JSON.stringify(body),
+    body: JSON.stringify({ deviceToken, ...body }),
   });
-  return res.json();
+  const data = await readJson(res);
+  if (data.status === "error" && data.error === "unpaired") requirePairing();
+  return data;
 }
+
+/**
+ * Pulls fresh state. Returns true if it was applied, false if a newer
+ * generation superseded it in flight. Throws on transport/server failure.
+ */
 async function fetchState() {
-  const res = await fetch(SCRIPT_URL + "?action=GET_STATE");
-  const data = await res.json();
-  if (data.status !== "ok") throw new Error(data.error || "bad response");
+  const gen = ++stateGen;
+
+  // Cache-bust explicitly. The same URL every time is exactly what a kiosk
+  // browser's webview cache will happily pin, and a pinned GET_STATE freezes
+  // the roster for the whole day.
+  const url = SCRIPT_URL
+    + "?action=GET_STATE"
+    + "&token=" + encodeURIComponent(deviceToken)
+    + "&_=" + Date.now();
+
+  const data = await readJson(await fetch(url, { cache: "no-store" }));
+
+  if (data.status !== "ok") {
+    if (data.error === "unpaired") {
+      requirePairing();
+      throw new ApiError("unpaired");
+    }
+    throw new ApiError(data.error || "bad response");
+  }
+
+  if (gen !== stateGen) return false; // a punch or newer fetch already won
+
   employees = data.employees;
+  lastSyncAt = Date.now();
+  // Trust the server's clock for elapsed time, so a tablet with the wrong
+  // time or timezone doesn't display nonsense shift lengths.
+  if (data.serverTime) {
+    const parsed = new Date(data.serverTime).getTime();
+    if (!isNaN(parsed)) clockSkewMs = Date.now() - parsed;
+  }
+  paintSync();
+  return true;
 }
 
 /* ---------------- header clock ---------------- */
@@ -494,9 +585,27 @@ function tickClock() {
 }
 setInterval(tickClock, 1000); tickClock();
 
+/* ---------------- sync freshness ---------------- */
+const STALE_MS = 4 * 60 * 1000;   // amber: a refresh cycle has been missed
+const DEAD_MS  = 12 * 60 * 1000;  // red: don't trust this list
+
+function paintSync() {
+  const el = $("hdr-sync");
+  if (!lastSyncAt) { el.hidden = true; return; }
+  const age = Date.now() - lastSyncAt;
+  el.hidden = false;
+  el.classList.toggle("stale", age >= STALE_MS && age < DEAD_MS);
+  el.classList.toggle("dead", age >= DEAD_MS);
+  if (age < 90 * 1000) el.textContent = "Synced just now";
+  else if (age < DEAD_MS) el.textContent = `Synced ${Math.floor(age / 60000)}m ago`;
+  else el.textContent = `⚠ Out of date — ${Math.floor(age / 60000)}m since last sync`;
+}
+setInterval(paintSync, 15000);
+
 /* ---------------- rendering ---------------- */
 function elapsed(iso) {
-  const ms = Date.now() - new Date(iso).getTime();
+  // Compare against the server's notion of now, not the tablet's.
+  const ms = (Date.now() - clockSkewMs) - new Date(iso).getTime();
   if (ms < 0) return "0m";
   const m = Math.floor(ms / 60000);
   return m < 60 ? `${m}m` : `${Math.floor(m / 60)}h ${m % 60}m`;
@@ -541,7 +650,9 @@ function showView(name) {
   $("btn-clockin").hidden = name !== "home";
   $("btn-admin").hidden = name !== "home";
 }
-$("btn-clockin").addEventListener("click", () => showView("clockin"));
+// Freshen the roster the moment someone goes looking at it, so the list they
+// tap is current rather than up to a refresh cycle old.
+$("btn-clockin").addEventListener("click", () => { showView("clockin"); refreshNow(); });
 $("btn-back").addEventListener("click", () => showView("home"));
 
 /* ---------------- toast ---------------- */
@@ -652,20 +763,27 @@ async function punchFlow(emp, dir) {
         punchType: dir,
         pinHash: await hashPin(pin),
       });
-    } catch {
+    } catch (err) {
       pinCtl.setBusy(false);
       pinCtl.close();
-      toast("No connection — punch not recorded");
+      toast(err instanceof ApiError
+        ? "Server problem — punch NOT recorded"
+        : "No connection — punch NOT recorded", 5000);
       return;
     }
     pinCtl.setBusy(false);
 
     if (resp.status === "ok") {
       wrongAttempts[attemptKey] = 0;
+      // Claim a new generation so any refresh already in flight — holding a
+      // snapshot from before this punch — is discarded instead of applied.
+      stateGen++;
+      lastSyncAt = Date.now();
       emp.status = dir;
       if (dir === "IN") emp.clockedInAt = resp.timestamp;
       else delete emp.clockedInAt;
       render();
+      paintSync();
       showView("home");
       pinCtl.success(dir === "IN" ? `Welcome, ${firstName(emp.name)}!` : `See you, ${firstName(emp.name)}!`);
       return;
@@ -682,6 +800,25 @@ async function punchFlow(emp, dir) {
       pinCtl.wrong();
       continue;
     }
+
+    if (resp.error === "locked") {
+      pinCtl.close();
+      toast(`Too many wrong PINs — locked for ${Math.ceil((resp.retryAfter || 300) / 60)} min`, 6000);
+      return;
+    }
+
+    // The card they tapped disagreed with the sheet. The punch was correctly
+    // refused rather than written twice; resync so the screen tells the truth.
+    if (resp.error === "already_in" || resp.error === "already_out") {
+      pinCtl.close();
+      toast(resp.error === "already_in"
+        ? `${firstName(emp.name)} is already clocked in`
+        : `${firstName(emp.name)} is already clocked out`, 5000);
+      refreshNow();
+      return;
+    }
+
+    if (resp.error === "unpaired") return; // requirePairing() already took over
 
     pinCtl.close();
     toast("Something went wrong — try again");
@@ -725,6 +862,11 @@ $("btn-admin").addEventListener("click", async () => {
       openAdmin();
       return;
     }
+    if (resp.error === "locked") {
+      pinCtl.close();
+      toast(`Admin locked for ${Math.ceil((resp.retryAfter || 300) / 60)} min`, 6000);
+      return;
+    }
     attempts++;
     if (attempts >= 3) {
       pinCtl.close();
@@ -744,6 +886,7 @@ $("btn-lock").addEventListener("click", () => {
   $("admin").classList.remove("show");
   // clear any sensitive form fields
   ["add-name","add-pin","add-pin2","adm-pin","adm-pin2"].forEach(id => $(id).value = "");
+  refreshNow();
 });
 
 function renderAdminList() {
@@ -881,40 +1024,155 @@ $("btn-purge").addEventListener("click", async () => {
   btn.disabled = false;
 });
 
+/* resync statuses from the punch history */
+$("btn-resync").addEventListener("click", async () => {
+  const btn = $("btn-resync");
+  btn.disabled = true;
+  btn.textContent = "Resyncing…";
+  try {
+    const resp = await api({ action: "RESYNC", adminPinHash: adminHash });
+    if (resp.status === "ok" && resp.employees) {
+      stateGen++;                 // this response IS the newest truth
+      employees = resp.employees;
+      lastSyncAt = Date.now();
+      render();
+      paintSync();
+      toast("Statuses rebuilt from the sheet");
+    } else toast("Resync failed");
+  } catch { toast("No connection"); }
+  btn.textContent = "Resync from sheet";
+  btn.disabled = false;
+});
+
+/* unpair all devices */
+$("btn-unpair").addEventListener("click", async () => {
+  const btn = $("btn-unpair");
+  if (!btn.dataset.armed) {
+    btn.dataset.armed = "1";
+    btn.textContent = "Tap again to confirm";
+    setTimeout(() => { delete btn.dataset.armed; btn.textContent = "Unpair all"; }, 4000);
+    return;
+  }
+  delete btn.dataset.armed;
+  btn.disabled = true;
+  try {
+    const resp = await api({ action: "UNPAIR_ALL", adminPinHash: adminHash });
+    // This tablet's own token is now dead too, so drop straight to pairing.
+    if (resp.status === "ok") requirePairing();
+    else toast("Unpair failed");
+  } catch { toast("No connection"); }
+  btn.textContent = "Unpair all";
+  btn.disabled = false;
+});
+
+/* ---------------- pairing ---------------- */
+function showBoot(msgHtml, { spin = false, retry = false, pair = false } = {}) {
+  $("boot").hidden = false;
+  $("boot-spin").hidden = !spin;
+  $("boot-retry").hidden = !retry;
+  $("boot-pair").hidden = !pair;
+  $("boot-msg").innerHTML = msgHtml;
+}
+
+// Called whenever the server says this device isn't paired (fresh tablet, or
+// the token was revoked). Drops the dead token and blocks the kiosk.
+function requirePairing() {
+  deviceToken = "";
+  localStorage.removeItem(TOKEN_KEY);
+  adminHash = null;
+  $("admin").classList.remove("show");
+  $("hdr-sync").hidden = true;
+  showBoot("This tablet isn't paired yet.<br>A manager needs to pair it with the admin PIN.", { pair: true });
+}
+
+$("boot-pair").addEventListener("click", async () => {
+  pinCtl.open({ title: "Pair tablet", sub: "Enter admin PIN" });
+  while (true) {
+    const pin = await pinCtl.waitForPin();
+    if (pin === null) return;
+
+    pinCtl.setBusy(true);
+    let resp;
+    try {
+      resp = await api({ action: "PAIR_DEVICE", adminPinHash: await hashPin(pin), label: "Kiosk" });
+    } catch (err) {
+      pinCtl.setBusy(false);
+      pinCtl.close();
+      toast(err instanceof ApiError ? "Server problem — try again" : "No connection");
+      return;
+    }
+    pinCtl.setBusy(false);
+
+    if (resp.status === "ok" && resp.deviceToken) {
+      deviceToken = resp.deviceToken;
+      localStorage.setItem(TOKEN_KEY, deviceToken);
+      pinCtl.close();
+      toast("Tablet paired");
+      boot();
+      return;
+    }
+    if (resp.error === "locked") {
+      pinCtl.close();
+      toast(`Admin locked for ${Math.ceil((resp.retryAfter || 300) / 60)} min`, 6000);
+      return;
+    }
+    pinCtl.wrong();
+  }
+});
+
 /* ---------------- boot ---------------- */
 async function boot() {
-  $("boot-spin").hidden = false;
-  $("boot-retry").hidden = true;
-  $("boot-msg").textContent = "Loading…";
+  showBoot("Loading…", { spin: true });
 
   await loadConfig();
   if (!SCRIPT_URL) {
-    $("boot-spin").hidden = true;
-    $("boot-msg").innerHTML = "Setup needed: create a <b>.env</b> file next to this page<br>with <b>SCRIPT_URL=</b> your Apps Script deployment URL.<br>See <b>.env.example</b>.";
+    showBoot("Setup needed: create a <b>.env</b> file next to this page<br>with <b>SCRIPT_URL=</b> your Apps Script deployment URL.<br>See <b>.env.example</b>.");
     return;
   }
+  if (!deviceToken) { requirePairing(); return; }
+
   try {
     await fetchState();
-  } catch {
-    $("boot-spin").hidden = true;
-    $("boot-msg").textContent = "Couldn't reach the server.";
-    $("boot-retry").hidden = false;
+  } catch (err) {
+    if (String(err.message) === "unpaired") return; // pairing screen is up
+    showBoot(err instanceof ApiError
+      ? "Server problem — the time clock backend didn't answer properly."
+      : "Couldn't reach the server.", { retry: true });
     return;
   }
   $("boot").hidden = true;
   render();
+  paintSync();
   showView("home");
 }
 $("boot-retry").addEventListener("click", boot);
 boot();
 
-/* background refresh every 5 min (skip while a modal or admin is open) */
-setInterval(async () => {
+/* ---------------- background refresh ----------------
+   Refresh is skipped only while the PIN pad is up (re-rendering under
+   someone's fingers is worse than 90s of staleness). It runs while the admin
+   panel is open, and fires immediately at the moments freshness actually
+   matters: opening the clock-in list, closing admin, and the screen waking. */
+let refreshing = false;
+
+async function refreshNow() {
+  if (refreshing || !deviceToken) return;
   if ($("pin-overlay").classList.contains("show")) return;
-  if ($("admin").classList.contains("show")) return;
-  if ($("boot").hidden === false) return;
-  try { await fetchState(); render(); } catch { /* quiet — next cycle retries */ }
-}, 5 * 60 * 1000);
+  refreshing = true;
+  try {
+    if (await fetchState()) render();
+  } catch {
+    // Leave the last-known list on screen; paintSync ages the header label
+    // so staff can see the data has stopped arriving.
+    paintSync();
+  } finally {
+    refreshing = false;
+  }
+}
+
+setInterval(refreshNow, 90 * 1000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshNow(); });
+window.addEventListener("online", refreshNow);
 
 /* nightly reload at 3am to flush stale state */
 (function scheduleReload() {

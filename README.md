@@ -57,6 +57,12 @@ Create a new Google Sheet with **three tabs**, named exactly:
   The `Hours` columns are decimal (e.g. `38.50`) for multiplying by wage;
   the `(h:m)` columns are the same value shown readably (e.g. `38h 30m`).
 
+A fourth tab, **`Status`**, is created and hidden automatically the first time
+the app runs. It caches each employee's current IN/OUT state so the kiosk
+never has to read the whole punch history to answer "who is on the clock".
+Don't edit it by hand: it is rebuilt from `Punches` every 30 minutes and
+whenever you tap **Resync from sheet** in the admin panel.
+
 ### 2. Generate your admin PIN hash
 
 Open any browser, press F12 → Console, paste this with your chosen 4-digit PIN:
@@ -100,7 +106,7 @@ In Apps Script: **Triggers (clock icon) → Add Trigger**
    upload `index.html`, `.env`, and `.nojekyll`, enable Pages in repo
    settings. (`.nojekyll` is required — without it GitHub Pages skips
    dotfiles and the app can't load `.env`.)
-3. Open the page — you should see the (empty) home screen
+3. Open the page — it will ask you to **pair this tablet** (see step 6)
 
 > **What the `.env` file is (and isn't).** Browsers have no environment
 > variables, so the app fetches `.env` from the host at runtime. Keeping the
@@ -110,10 +116,17 @@ In Apps Script: **Triggers (clock icon) → Add Trigger**
 > `SCRIPT_URL` (the browser needs it anyway, and all actions are PIN-gated
 > server-side), but never put real secrets in it.
 
-### 6. Add employees
+### 6. Pair the tablet, then add employees
 
-Tap the **gear icon** (bottom-left) → enter your admin PIN → **Add employee**.
-Each employee gets a name and their own 4-digit PIN. Done.
+On first open the page shows **Pair this tablet**. Tap it and enter the admin
+PIN. The server issues that device a token, which the tablet stores locally
+and sends with every request from then on. You only do this once per device.
+
+Until a tablet is paired it can't see the roster or record anything, so the
+deployment URL on its own is useless to anyone who finds it.
+
+Then tap the **gear icon** (bottom-left) → enter your admin PIN → **Add
+employee**. Each employee gets a name and their own 4-digit PIN. Done.
 
 ### 7. Tablet kiosk mode
 
@@ -135,10 +148,14 @@ Each employee gets a name and their own 4-digit PIN. Done.
 
 - **Employees** — see live status, reset anyone's PIN, delete (two-tap
   confirm; an open shift is auto-closed with an OUT punch so hours count)
+- **Resync from sheet** — applies hand-edits to `Punches` immediately instead
+  of waiting for the next 30-minute rebuild
 - **Add employee** — name + PIN
 - **Change admin PIN**
 - **Purge punch history** — permanently deletes punches *before* a chosen
   date. Run only after payroll for those periods is finalized and exported.
+- **Unpair all tablets** — revokes every device token, including this one.
+  Use if a tablet is lost or stolen; each tablet must then re-pair.
 
 ## Payroll
 
@@ -160,11 +177,48 @@ decimal hours (for wage math) and as readable `Xh Ym`.
 - Only SHA-256 PIN hashes are stored; raw PINs never leave the device.
 - Hashes are **never sent to the browser** — the server verifies every
   punch and every admin action against the `Employees` sheet.
-- The deployment URL is unguessable but treat it like a password anyway —
-  it lives in `.env` (gitignored) rather than in the page source, so it
-  never lands in a public repo.
+- **Every request needs a device token.** Tokens are issued only in exchange
+  for the admin PIN and live in the tablet's `localStorage` plus the script's
+  properties. They are never in `.env`, the page source, or the repo, so the
+  deployment URL by itself reveals nothing and cannot punch anyone in.
+- **PIN attempts are rate-limited server-side**: 5 failures on one employee
+  (or on the admin PIN) locks that PIN for 5 minutes. The kiosk's 3-strike
+  message is only cosmetic; this is the control that actually holds, because
+  a 4-digit PIN is just 10,000 guesses.
+- `.env` still holds `SCRIPT_URL`, and anything the page can fetch a visitor
+  can fetch. That's fine — the URL is no longer sufficient for anything.
 
 ## Troubleshooting
+
+**The kiosk is slow to load, and got slower over time**
+
+Fixed in the current version, but worth knowing: the app used to read the
+entire `Punches` sheet on every status check, so load time grew with your
+punch history. It now reads the small `Status` tab instead, which is sized by
+headcount rather than history. If it is still slow:
+
+- The first request after a quiet period pays an Apps Script **cold start**
+  of a few seconds. This is normal and unavoidable on the free tier.
+- Check the `Status` tab exists and has one row per employee. If it's empty,
+  tap **Resync from sheet**.
+
+**Nobody shows as clocked in, but people are on shift**
+
+- Tap **Resync from sheet** in the admin panel. This rebuilds statuses from
+  the real punch history.
+- Check nobody **sorted the `Punches` sheet**. Sorting is safe now (statuses
+  are chosen by timestamp, not row position), but it used to flip everyone to
+  OUT, so it's worth confirming the data itself looks right.
+- Check the header's **"Synced Xm ago"** label. If it's amber or red the
+  tablet has lost contact with the server, and the list you're looking at is
+  frozen rather than accurate.
+
+**"Already clocked in" when tapping clock in**
+
+The sheet says they're already on the clock, so the punch was refused instead
+of writing a duplicate (duplicates silently shorten paid hours). The kiosk
+resyncs itself right after showing this. If the sheet is genuinely wrong, add
+a correcting row in `Punches` and tap **Resync from sheet**.
 
 **Admin PIN doesn't unlock the panel**
 - Check cell `A2` in `Employees` is the number `0` — a blank or different
