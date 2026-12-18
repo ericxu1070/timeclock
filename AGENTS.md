@@ -17,7 +17,7 @@ No build step, no package manager, no test suite.
 
 - `Code.gs`: paste into the Sheet's Extensions, Apps Script editor, then Deploy, Manage deployments, edit the existing deployment, New version. A new deployment changes the URL and breaks the kiosk. Set the script time zone to the restaurant's.
 - `index.html` plus `.env` (and `.nojekyll`): push to the GitHub Pages branch; Pages serves them as-is.
-- After a backend redeploy that changes auth, re-pair each tablet (README step 6).
+- Already paired tablets keep working after a backend redeploy; re-pair only after Unpair all.
 - The pay period trigger (`updatePayPeriod`, every 30 minutes) is set up once in the Apps Script UI.
 
 ## Checks (no real tests exist)
@@ -27,7 +27,7 @@ No build step, no package manager, no test suite.
 
 ## Auth model
 
-Every request except `PAIR_DEVICE` needs a device token. Tokens are minted by `PAIR_DEVICE` (admin PIN required), stored in Script Properties (`DEVICE_TOKENS`) and the tablet's `localStorage`. Never put secrets in `.env`, `index.html`, or the repo.
+Every request except `PAIR_DEVICE` needs a device token. Tokens are minted by `PAIR_DEVICE` (admin PIN required), stored in Script Properties (`DEVICE_TOKENS`; pairing attempts throttle in `PAIR_THROTTLE`) and the tablet's `localStorage`. Never put secrets in `.env`, `index.html`, or the repo.
 
 ## Do not
 
