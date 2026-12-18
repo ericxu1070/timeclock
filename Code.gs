@@ -26,6 +26,7 @@ var SHEET_STATUS = "Status";
 
 var PROP_TOKENS = "DEVICE_TOKENS";
 var PROP_THROTTLE = "PIN_THROTTLE";
+var PROP_PAIR = "PAIR_THROTTLE";
 
 // PIN brute-force policy. A 4-digit PIN is only 10,000 guesses, so the
 // server — not the kiosk UI — has to be the thing that counts failures.
@@ -228,8 +229,50 @@ function tokenValid(token) {
   return false;
 }
 
+// PAIR_DEVICE is the one action open to anyone who knows the public URL, so
+// it gets its own throttle, separate from the admin panel's. The failure
+// counter never decays and is cleared only by a correct PIN. Every 5th
+// failure locks pairing for LOCKOUT_MS * 2^(n/5 - 1), capped at 24 hours,
+// so a stranger is held to about 5 guesses a day once the ramp is done and
+// cannot lock the real admin out of the admin panel. The whole check runs
+// under the script lock so parallel requests cannot share one attempt.
+// To reset by hand, delete the PAIR_THROTTLE script property.
+function pairGate(adminPinHash) {
+  var props = PropertiesService.getScriptProperties();
+  var lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    var st = {};
+    try {
+      st = JSON.parse(props.getProperty(PROP_PAIR) || "{}") || {};
+    } catch (err) {
+      st = {};
+    }
+    var now = Date.now();
+    var left = (st.until || 0) - now;
+    if (left > 0) return jsonOut({ status: "error", error: "locked", retryAfter: Math.ceil(left / 1000) });
+
+    if (verifyAdmin(adminPinHash)) {
+      props.deleteProperty(PROP_PAIR);
+      return null;
+    }
+
+    st.n = (st.n || 0) + 1;
+    if (st.n % 5 === 0) {
+      var ms = Math.min(LOCKOUT_MS * Math.pow(2, st.n / 5 - 1), 24 * 3600 * 1000);
+      st.until = now + ms;
+      props.setProperty(PROP_PAIR, JSON.stringify(st));
+      return jsonOut({ status: "error", error: "locked", retryAfter: Math.ceil(ms / 1000) });
+    }
+    props.setProperty(PROP_PAIR, JSON.stringify(st));
+    return jsonOut({ status: "error", error: "bad_pin" });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
 function pairDevice(data) {
-  var gate = guardAdmin(data.adminPinHash);
+  var gate = pairGate(data.adminPinHash);
   if (gate) return gate;
 
   var lock = LockService.getScriptLock();
@@ -275,6 +318,7 @@ function normHash(v) {
 }
 
 function verifyPin(employeeId, pinHash) {
+  if (String(employeeId) === "0") return false; // admin row is not a punchable employee
   var given = normHash(pinHash);
   if (given.length !== 64) return false;
   var rows = employeeRows();

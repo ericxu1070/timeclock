@@ -753,7 +753,7 @@ Config cells `PAY_START` / `PAY_END` in B1/B2. Summary table from row 4.
 - [ ] Open Apps Script from the sheet, paste `Code.gs`, deploy as web app,
       copy the deployment URL
 - [ ] Set up a time-based trigger for `updatePayPeriod` (every 30 minutes)
-- [ ] Edit `index.html`: paste the Apps Script URL into `SCRIPT_URL`
+- [ ] Copy `.env.example` to `.env` and set `SCRIPT_URL` to the Apps Script URL
 - [ ] Host `index.html` (GitHub Pages is free and takes 2 minutes to set up)
 - [ ] Open the URL on the tablet, set up kiosk mode
 - [ ] Use the in-app admin panel to add all employees and set their PINs

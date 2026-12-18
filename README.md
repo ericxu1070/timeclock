@@ -14,6 +14,7 @@ No subscriptions, no backend server — Google Apps Script (free) is the backend
 | `Code.gs` | The Apps Script backend, pasted into your Google Sheet |
 | `.env.example` | Template for `.env` — holds your `SCRIPT_URL` config |
 | `.nojekyll` | Makes GitHub Pages serve the `.env` dotfile |
+| `tablet-setup.html` | Staff-facing guide for pairing a tablet and reading the kiosk |
 | `timeclock-plan.md` | Full design document |
 
 ---
@@ -186,7 +187,40 @@ decimal hours (for wage math) and as readable `Xh Ym`.
   message is only cosmetic; this is the control that actually holds, because
   a 4-digit PIN is just 10,000 guesses.
 - `.env` still holds `SCRIPT_URL`, and anything the page can fetch a visitor
-  can fetch. That's fine — the URL is no longer sufficient for anything.
+  can fetch. That's fine; the URL is no longer sufficient for anything.
+
+### What the device token stops, and what it doesn't
+
+Stops: anyone on the internet who only knows the public `SCRIPT_URL` (it is
+committed in `.env`). Without a valid token they cannot read the roster, punch
+anyone in or out, or run any admin action. Every reply is just `unpaired`.
+The only unauthenticated action is `PAIR_DEVICE`, which needs the admin PIN.
+It has its own lockout, separate from the admin panel's: the failure count
+never resets except on a correct PIN, and every 5th failure locks pairing for
+5, 10, 20, ... minutes, capped at 24 hours. Once the ramp is done a stranger
+gets about 5 guesses a day, so the 10,000-PIN space takes years to cover, and
+their guesses cannot lock you out of the admin panel. The admin row (ID 0)
+also cannot be guessed through the punch action.
+
+Does not stop:
+
+- **Someone who has the admin PIN.** They can pair their own device.
+- **A tablet that is lost or stolen while paired.** Its token works until you
+  tap **Unpair all tablets** (then re-pair the rest).
+- **A patient, lucky guesser.** About 5 guesses a day is slow, not impossible.
+  A 4-digit PIN stays a weak secret. A stronger option is a long random
+  pairing code kept in Script Properties instead of the admin PIN.
+- **Pairing lockout nuisance.** A stranger can keep pairing locked (up to 24
+  hours), so you could not pair a new tablet until it expires. To reset it
+  sooner, delete the `PAIR_THROTTLE` script property. Already paired tablets
+  and the admin panel keep working.
+- **Anyone who can read the tablet's `localStorage` or the Script Properties.**
+  Tokens are stored there in plain text.
+
+Deploying this version: redeploy `Code.gs` as a new version of the existing
+web app (Deploy, Manage deployments, edit, New version). No new Script
+Properties are set by hand and already paired tablets keep working.
+
 
 ## Troubleshooting
 
