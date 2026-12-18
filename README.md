@@ -14,6 +14,7 @@ No subscriptions, no backend server — Google Apps Script (free) is the backend
 | `Code.gs` | The Apps Script backend, pasted into your Google Sheet |
 | `.env.example` | Template for `.env` — holds your `SCRIPT_URL` config |
 | `.nojekyll` | Makes GitHub Pages serve the `.env` dotfile |
+| `tablet-setup.html` | Staff-facing guide for pairing a tablet and reading the kiosk |
 | `timeclock-plan.md` | Full design document |
 
 ---
@@ -186,7 +187,30 @@ decimal hours (for wage math) and as readable `Xh Ym`.
   message is only cosmetic; this is the control that actually holds, because
   a 4-digit PIN is just 10,000 guesses.
 - `.env` still holds `SCRIPT_URL`, and anything the page can fetch a visitor
-  can fetch. That's fine — the URL is no longer sufficient for anything.
+  can fetch. That's fine; the URL is no longer sufficient for anything.
+
+### What the device token stops, and what it doesn't
+
+Stops: anyone on the internet who only knows the public `SCRIPT_URL` (it is
+committed in `.env`). Without a valid token they cannot read the roster, punch
+anyone in or out, or run any admin action. Every reply is just `unpaired`.
+The only unauthenticated action is `PAIR_DEVICE`, which needs the admin PIN
+and sits behind the 5-failures-per-5-minutes lockout.
+
+Does not stop:
+
+- **Someone who has the admin PIN.** They can pair their own device.
+- **A tablet that is lost or stolen while paired.** Its token works until you
+  tap **Unpair all tablets** (then re-pair the rest).
+- **Lockout abuse.** Wrong guesses at `PAIR_DEVICE` count against the shared
+  admin lockout, so a stranger can keep the admin PIN locked out for 5 minutes
+  at a time (a nuisance, not a break-in). Employee PINs are not affected.
+- **Anyone who can read the tablet's `localStorage` or the Script Properties.**
+  Tokens are stored there in plain text.
+
+Deploying this version: set no new Script Properties by hand (tokens are
+created by pairing). Redeploy `Code.gs` as a new version of the existing web
+app, then re-pair each tablet.
 
 ## Troubleshooting
 
